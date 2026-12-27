@@ -7,9 +7,41 @@ import trimesh
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 
 
-def export(scene, model, parts, finishes):
+def export(scene, model, parts, finishes, *, body_name=None, output=None):
+    """Export one generated vessel. Specify body_name in multi-vessel scenes."""
     scene = Path(scene)
-    target = scene.with_name("asset.usdc")
+    tree = ET.parse(scene)
+    compiler = tree.find("compiler")
+    meshdir = scene.parent
+    if compiler is not None:
+        meshdir /= compiler.get("meshdir", compiler.get("assetdir", ""))
+    files = {m.get("name", Path(m.get("file")).stem): meshdir / m.get("file")
+             for m in tree.findall("asset/mesh[@file]")}
+    candidates = {}
+    for node in tree.findall(".//worldbody//body[@name]"):
+        if body_name is not None and node.get("name") != body_name:
+            continue
+        bid = model.body(node.get("name")).id
+        colliders = []
+        for geom in node.findall("geom[@mesh]"):
+            gid = model.geom(geom.get("name")).id if geom.get("name") else None
+            group = model.geom_group[gid] if gid is not None else int(geom.get("group", 0))
+            if group == 3 or geom.get("class", "").endswith("collision"):
+                colliders.append(files[geom.get("mesh")])
+        if colliders:
+            candidates[bid] = colliders
+    if len(candidates) != 1:
+        raise ValueError("Expected one vessel with collision meshes. Specify body_name for multiple instances")
+    body, colliders = next(iter(candidates.items()))
+    target = Path(output) if output is not None else scene.with_name("asset.usdc")
+    meshes = ((path.stem, trimesh.load(str(path), force="mesh", process=False))
+              for path in colliders)
+    return write_asset(target, parts, finishes, meshes, model.body_mass[body],
+                       model.body_ipos[body], model.body_inertia[body], model.body_iquat[body])
+
+
+def write_asset(target, parts, finishes, colliders, mass_kg, center, inertia, q):
+    """Write local geometry and principal inertia with a scalar-first quaternion."""
     stage = Usd.Stage.CreateNew(str(target))
     UsdGeom.SetStageMetersPerUnit(stage, 1.)
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
@@ -18,11 +50,9 @@ def export(scene, model, parts, finishes):
     stage.SetDefaultPrim(root)
     UsdPhysics.RigidBodyAPI.Apply(root)
     mass = UsdPhysics.MassAPI.Apply(root)
-    body = model.body("mug").id
-    mass.CreateMassAttr(float(model.body_mass[body]))
-    mass.CreateCenterOfMassAttr(Gf.Vec3f(*map(float, model.body_ipos[body])))
-    mass.CreateDiagonalInertiaAttr(Gf.Vec3f(*map(float, model.body_inertia[body])))
-    q = model.body_iquat[body]
+    mass.CreateMassAttr(float(mass_kg))
+    mass.CreateCenterOfMassAttr(Gf.Vec3f(*map(float, center)))
+    mass.CreateDiagonalInertiaAttr(Gf.Vec3f(*map(float, inertia)))
     mass.CreatePrincipalAxesAttr(Gf.Quatf(float(q[0]), Gf.Vec3f(*map(float, q[1:]))))
 
     def mesh_at(path, mesh):
@@ -39,14 +69,13 @@ def export(scene, model, parts, finishes):
         mat = UsdShade.Material.Define(stage, path)
         shader = UsdShade.Shader.Define(stage, path + "/Surface")
         shader.CreateIdAttr("UsdPreviewSurface")
-        shader.CreateInput("useSpecularWorkflow", Sdf.ValueTypeNames.Int).Set(1)
+        shader.CreateInput("useSpecularWorkflow", Sdf.ValueTypeNames.Int).Set(0)
         rgba = finish["rgba"]
         shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*rgba[:3]))
         shader.CreateInput("opacity", Sdf.ValueTypeNames.Float).Set(float(rgba[3]))
         shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(
-            float(1. - finish["shininess"]))
-        shader.CreateInput("specularColor", Sdf.ValueTypeNames.Color3f).Set(
-            Gf.Vec3f(*([float(finish["specular"])] * 3)))
+            float(finish["roughness"]))
+        shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(float(finish["metallic"]))
         mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
         materials.append(mat)
         physical = UsdPhysics.MaterialAPI.Apply(mat.GetPrim())
@@ -57,19 +86,14 @@ def export(scene, model, parts, finishes):
         visual = mesh_at(f"/Asset/Visual/{part}", mesh)
         UsdShade.MaterialBindingAPI.Apply(visual.GetPrim()).Bind(mat)
 
-    tree = ET.parse(scene)
     count = 0
-    for geom in tree.getroot().iter("geom"):
-        name = geom.get("name", "")
-        if not name.startswith("collision_"):
-            continue
-        mesh = trimesh.load(str(scene.parent / (name + ".obj")), force="mesh", process=False)
-        collision = mesh_at(f"/Asset/Collision/{name}", mesh)
+    for label, mesh in colliders:
+        collision = mesh_at(f"/Asset/Collision/hull_{count:03d}", mesh)
         collision.CreatePurposeAttr(UsdGeom.Tokens.guide)
         UsdPhysics.CollisionAPI.Apply(collision.GetPrim())
         UsdPhysics.MeshCollisionAPI.Apply(collision.GetPrim()).CreateApproximationAttr(
             UsdPhysics.Tokens.convexHull)
-        mat = materials[0 if name.startswith("collision_body_") else 1]
+        mat = materials[0 if "handle" not in label else 1]
         UsdShade.MaterialBindingAPI.Apply(collision.GetPrim()).Bind(mat, materialPurpose="physics")
         count += 1
     stage.GetRootLayer().Save()

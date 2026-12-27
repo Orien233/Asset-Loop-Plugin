@@ -207,6 +207,7 @@ import json
 _MATERIALS = (
     {
         "material_family": "ceramic",
+        "metallic": 0, "roughness": 0.26,
         "rgba": [0.92, 0.90, 0.86, 1.0],
         "specular": 0.35,
         "shininess": 0.6,
@@ -215,6 +216,7 @@ _MATERIALS = (
     },
     {
         "material_family": "polypropylene",
+        "metallic": 0, "roughness": 0.57,
         "rgba": [0.85, 0.85, 0.82, 1.0],
         "specular": 0.15,
         "shininess": 0.3,
@@ -223,6 +225,7 @@ _MATERIALS = (
     },
     {
         "material_family": "borosilicate glass",
+        "metallic": 0, "roughness": 0.08,
         "rgba": [0.88, 0.94, 0.95, 0.35],
         "specular": 0.9,
         "shininess": 0.95,
@@ -231,6 +234,7 @@ _MATERIALS = (
     },
     {
         "material_family": "stainless steel",
+        "metallic": 1, "roughness": 0.24,
         "rgba": [0.70, 0.71, 0.73, 1.0],
         "specular": 0.8,
         "shininess": 0.85,
@@ -266,6 +270,7 @@ def finish(seed, part):
         "part": part_name,
         "material_family": base["material_family"],
         "rgba": [float(component) for component in base["rgba"]],
+        "metallic": base["metallic"], "roughness": base["roughness"],
         "specular": float(base["specular"]),
         "shininess": float(base["shininess"]),
         "density_kg_m3": float(base["density_kg_m3"]),

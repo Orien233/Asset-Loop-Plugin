@@ -5,7 +5,7 @@ import xml.etree.ElementTree as ET
 
 import trimesh
 
-import quality
+from asset_loop import quality
 
 
 class MassTests(unittest.TestCase):

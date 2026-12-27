@@ -2,7 +2,7 @@ import math
 import mujoco
 
 
-def test(model):
+def test(model, tilt=False):
     data = mujoco.MjData(model)
     body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "mug")
     floor = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
@@ -13,6 +13,21 @@ def test(model):
     if joint < 0 or model.jnt_type[joint] != mujoco.mjtJoint.mjJNT_FREE:
         return {"pass": False, "reason": "Mug requires a freejoint"}
     dof = int(model.jnt_dofadr[joint])
+    if tilt:
+        address = int(model.jnt_qposadr[joint])
+        half = math.radians(15)
+        data.qpos[address+3:address+7] = (math.cos(half), math.sin(half), 0, 0)
+        mujoco.mj_forward(model, data)
+        # Use compiled hull vertices to set a 12 mm release clearance.
+        import numpy as np
+        heights = []
+        for gid in range(model.ngeom):
+            if model.geom_bodyid[gid] == body and model.geom_group[gid] == 3:
+                mesh = model.geom_dataid[gid]
+                start = model.mesh_vertadr[mesh]
+                vertices = model.mesh_vert[start:start + model.mesh_vertnum[mesh]]
+                heights.append(data.geom_xpos[gid, 2] + np.min(vertices @ data.geom_xmat[gid, 6:]))
+        data.qpos[address+2] += .012 - min(heights)
     steps = round(1.0 / float(model.opt.timestep))
     finite = dict.fromkeys(("qpos", "qvel", "qacc", "contacts"), True)
     penetration = 0.0
@@ -36,7 +51,7 @@ def test(model):
     for tick in range(2 * steps):
         if not sample():
             break
-        if tick == steps:
+        if not tilt and tick == steps:
             data.qvel[dof] = 0.08
         mujoco.mj_step(model, data)
 
@@ -97,6 +112,7 @@ def test(model):
         reasons.append("MuJoCo warning")
     if not math.isfinite(data.time) or abs(data.time - 2.0) > 1e-6:
         reasons.append("Simulation did not complete two seconds")
+    simulation_ok = not reasons
     if not floor_contact:
         reasons.append("No final floor contact")
     for name, limit in limits.items():
@@ -105,6 +121,9 @@ def test(model):
 
     return {
         **metrics,
+        "simulation_ok": simulation_ok,
+        "timestep": float(model.opt.timestep),
+        "release_deg": 30 if tilt else 0,
         "finite_checks": finite,
         "floor_contact": floor_contact,
         "limits": limits,

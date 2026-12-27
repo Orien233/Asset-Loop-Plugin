@@ -31,17 +31,16 @@ def adapt(parts, record, output):
     geoms = "".join(
         f'<geom type="mesh" mesh="{n}_mesh" material="ceramic" contype="0" '
         'conaffinity="0" mass="0" group="1"/>'
-        f'<geom name="{n}_contact" type="mesh" mesh="{n}_mesh" contype="2" '
-        'conaffinity="1" mass="0" group="3" rgba="0 0 0 0"/>' for n in ("body", "handle"))
+        for n in ("body", "handle"))
     xml = f'''<mujoco model="mug">
 <compiler angle="radian" inertiafromgeom="false"/>
 <option gravity="0 0 -9.81" timestep=".001"/>
-<default><geom solref=".006 1" friction=".8 .005 .0001"/></default>
+<default><default class="collision"><geom condim="6" contype="1" conaffinity="1"/></default></default>
 <visual><global offwidth="768" offheight="768"/>
 <headlight ambient=".25 .25 .25" diffuse=".15 .15 .15" specular="0 0 0"/></visual>
 <asset>{assets}<material name="ceramic" rgba=".8 .79 .75 1"/></asset>
 <worldbody>
-<geom name="floor" type="plane" size="0 0 .1" rgba=".62 .64 .66 1" contype="1" conaffinity="2"/>
+<geom name="floor" solref=".006 1" type="plane" size="0 0 .1" rgba=".62 .64 .66 1" contype="1" conaffinity="1"/>
 <light pos="-1 -2 3" dir="1 2 -3" directional="true" diffuse=".7 .68 .65"/>
 <light pos="2 -1 2" dir="-2 1 -2" directional="true" diffuse=".35 .38 .42"/>
 <light pos="0 2 3" dir="0 -2 -3" directional="true" diffuse=".4 .4 .4"/>
