@@ -1,23 +1,14 @@
 __pycache__/
-*.py[cod]
-*.egg-info/
-*.bak
-.DS_Store
-recorded_data/
-
-.venvs/
+*.pyc
+*.pyo
+*.pyd
 .venv/
-.venv-newton-cameras/
-deps/
 .pytest_cache/
-dist/
+*.egg-info/
+.env
+.env.*
+!.env.example
+*.log
+runs/
 build/
-
-# Local experiment outputs and downloaded benchmark dependencies.
-/benchmark_runs/
-/eval_results/
-/results/*/
-
-# Public dataset download locations used by the CLI and quickstart.
-/data/
-/simscale_datasets/
+dist/
