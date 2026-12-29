@@ -9,7 +9,9 @@ import numpy as np
 import trimesh
 from pxr import Usd, UsdShade
 
-from asset_loop import assembly, quality, scene_io, usd_export, materials
+from asset_loop import assembly, probes, usd_export
+from asset_loop.backends.base import Sample
+from asset_loop.backends.geometry_backend import GeometryBackend
 from examples import mug
 
 
@@ -19,20 +21,20 @@ class AssemblyTests(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory(dir=Path.cwd())
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.root = Path(cls.tmp.name)
-        row = dict(group="mugs", id="test")
-        cls.parts = quality.align_parts(*mug.build(311)[:2])
-        scene_io.adapt(cls.parts, row, cls.root)
-        cls.scene = Path(row["scene"])
-        cls.finishes = materials.materialize(mug, 311, cls.scene.parent)
-        quality.author_mass(cls.scene, *cls.parts, cls.finishes[0]["density_kg_m3"])
-        cls.count = quality.collision_parts(cls.scene, *cls.parts)
-        cls.asset = assembly.split_asset(cls.scene, 311, *cls.parts)
+        row = dict(group="assets", id="test", seed=311)
+        sample = cls.sample = Sample(mug, cls.root, "dual", row, False, "handled_vessel")
+        GeometryBackend().evaluate(sample)
+        cls.parts = tuple(sample.parts.values())
+        cls.usd_parts = {sample.meta["part_ids"][k]: v for k, v in sample.parts.items()}
+        cls.finishes = {sample.meta["part_ids"][k]: v for k, v in sample.finishes.items()}
+        cls.count = len(sample.hulls)
+        cls.asset, cls.scene = assembly.split_asset(sample)
 
     def test_fixed_asset_and_semantics(self):
         model = mujoco.MjModel.from_xml_path(str(self.asset))
         self.assertEqual((model.njnt, model.ncam, model.nlight), (0, 0, 0))
         self.assertIsNone(ET.parse(self.asset).find("option"))
-        self.assertTrue(20 <= self.count <= 35)
+        self.assertTrue(1 <= self.count <= 32)
         meta = json.loads(self.asset.with_name("metadata.json").read_text())
         data = mujoco.MjData(model)
         mujoco.mj_forward(model, data)
@@ -78,7 +80,8 @@ class AssemblyTests(unittest.TestCase):
         tree.write(path)
         model = mujoco.MjModel.from_xml_path(str(path))
         alpha = model.geom_rgba.copy()
-        self.assertFalse(quality.collision_handle_opening(model, *self.parts)["pass_"])
+        from dataclasses import replace
+        self.assertFalse(probes.evaluate(replace(self.sample, model=model))["results"]["through_hole"]["pass_"])
         np.testing.assert_array_equal(model.geom_rgba, alpha)
 
     def test_outer_grasp_and_axes(self):
@@ -106,16 +109,16 @@ class AssemblyTests(unittest.TestCase):
             geom.set("name", f"part-{i}")
         tree.write(asset)
         model = mujoco.MjModel.from_xml_path(str(asset))
-        path, count = usd_export.export(asset, model, self.parts, self.finishes)
+        path, count = usd_export.export(asset, model, self.usd_parts, self.finishes)
         self.assertEqual(count, self.count)
         self.assertTrue(usd_export.validate(path)["pass_"])
 
     def test_pbr_round_trip(self):
         model = mujoco.MjModel.from_xml_path(str(self.scene))
-        path, n = usd_export.export(self.scene, model, self.parts, self.finishes)
+        path, n = usd_export.export(self.scene, model, self.usd_parts, self.finishes)
         self.assertEqual(n, self.count)
         stage = Usd.Stage.Open(str(path))
-        for part in ("body", "handle"):
+        for part in self.usd_parts:
             mat = model.material(part + "_finish").id
             shader = UsdShade.Shader.Get(stage, f"/Asset/Looks/{part}/Surface")
             for key in ("metallic", "roughness"):

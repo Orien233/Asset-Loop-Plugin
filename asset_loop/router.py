@@ -12,17 +12,17 @@ DEFAULT_BACKEND = "dual"
 
 MODULE_ALIASES = {"usd-core": "pxr"}
 
-_GEOMETRY = ("numpy", "scipy", "trimesh")
-_BOOLEAN = _GEOMETRY + ("manifold3d",)
+_GEOMETRY = ("numpy", "scipy", "trimesh", "manifold3d", "PIL")
+_BOOLEAN = _GEOMETRY + ("coacd",)
 
 REQUIREMENTS: Dict[str, tuple] = {
     "geometry_only": _GEOMETRY,
-    "mujoco": _BOOLEAN + ("mujoco", "PIL"),
+    "mujoco": _BOOLEAN + ("mujoco",),
     "isaac_usd": _BOOLEAN + ("usd-core",),
-    "dual": _BOOLEAN + ("mujoco", "PIL", "usd-core"),
+    "dual": _BOOLEAN + ("mujoco", "usd-core"),
 }
 
-ALL_DEPENDENCIES = ("numpy", "scipy", "trimesh", "manifold3d", "mujoco", "PIL", "usd-core")
+ALL_DEPENDENCIES = ("numpy", "scipy", "trimesh", "manifold3d", "mujoco", "PIL", "usd-core", "coacd")
 
 
 def _has_module(name: str) -> bool:

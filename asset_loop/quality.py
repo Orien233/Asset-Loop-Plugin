@@ -1,116 +1,129 @@
-"""Task-independent checks for the current upright, handled-vessel adapter."""
-from pathlib import Path
-import math
-import xml.etree.ElementTree as ET
-
+"""Shared geometry gates and per-material convex decomposition."""
 import numpy as np
 import trimesh
 
-
-def align_parts(body, handle):
-    """Use the same frame as compare.adapt for exported and tested geometry."""
-    parts = (body.copy(), handle.copy())
-    origin = np.r_[body.centroid[:2], min(m.bounds[0, 2] for m in parts)]
-    angle = -math.atan2(handle.centroid[1] - origin[1], handle.centroid[0] - origin[0])
-    transform = trimesh.transformations.rotation_matrix(angle, [0, 0, 1])
-    for part in parts:
-        part.apply_translation(-origin)
-        part.apply_transform(transform)
-    return parts
+from .mass import integrate, integrate_links
+from .materials import validate_finishes
 
 
-def vertical_hits(triangles, xy):
-    """Distinct intersections of a vertical line with a triangle mesh."""
-    a, b, c = triangles[:, 0], triangles[:, 1], triangles[:, 2]
-    u, v = b[:, :2] - a[:, :2], c[:, :2] - a[:, :2]
-    d = np.asarray(xy) - a[:, :2]
-    det = u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0]
-    valid = np.abs(det) > 1e-16
-    det = np.where(valid, det, 1.)
-    s = (d[:, 0] * v[:, 1] - d[:, 1] * v[:, 0]) / det
-    t = (u[:, 0] * d[:, 1] - u[:, 1] * d[:, 0]) / det
-    valid &= (s >= -1e-10) & (t >= -1e-10) & (s + t <= 1 + 1e-10)
-    z = a[:, 2] + s * (b[:, 2] - a[:, 2]) + t * (c[:, 2] - a[:, 2])
-    return np.unique(np.round(z[valid], 9))
+def validate_sites(sites):
+    if not isinstance(sites, dict):
+        raise ValueError("sites must be a mapping")
+    result = {}
+    for name, site in sites.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Empty site name")
+        if not isinstance(site, dict) or "pos" not in site:
+            raise ValueError(f"Site {name} requires pos")
+        pos = np.asarray(site["pos"], float)
+        if pos.shape != (3,) or not np.isfinite(pos).all():
+            raise ValueError(f"Invalid position for {name}")
+        result[name] = dict(pos=pos.tolist())
+        if "xyaxes" in site:
+            axes = np.asarray(site["xyaxes"], float)
+            if axes.shape != (6,) or not np.isfinite(axes).all():
+                raise ValueError(f"Invalid axes for {name}")
+            axes = axes.reshape(2, 3)
+            if not np.allclose(axes @ axes.T, np.eye(2), atol=1e-6):
+                raise ValueError(f"Expected orthonormal xyaxes for {name}")
+            result[name]["xyaxes"] = axes.ravel().tolist()
+    return result
 
 
-def vessel(body, handle):
-    meshes = (body, handle)
-    valid = all(len(m.faces) and np.isfinite(m.vertices).all() and m.is_volume
-                for m in meshes)
-    if not valid:
-        return dict(pass_=False, reason="Invalid closed part")
-    low, high = body.bounds
-    height = float(high[2] - low[2])
-    center = (low[:2] + high[:2]) / 2
-    radius = float(np.min(high[:2] - low[:2]) / 2)
-    if height <= 0 or radius <= 0:
-        return dict(pass_=False, reason="Degenerate vessel")
-    depths = []
-    for dx in (-.12, .013, .14):
-        for dy in (-.13, .017, .12):
-            hits = vertical_hits(body.triangles, center + radius * np.array([dx, dy]))
-            depths.append(float(high[2] - hits[-1]) if len(hits) >= 2 else 0.)
-    # This is a geometry sanity check for an open cavity, with a configurable
-    # adapter heuristic of 20% of height. It imposes no hook or gripper size.
-    cavity = min(depths) >= .2 * height
-    # Look for actual overlap of sampled handle vertices with the body solid.
-    # A small sample makes this an attachment check, not a proof of union.
-    vertices = np.asarray(handle.vertices)
-    near = vertices[(vertices[:, 0] <= high[0] + .002) &
-                    (vertices[:, 1] >= low[1]) & (vertices[:, 1] <= high[1])]
-    if len(near) > 96:
-        near = near[np.linspace(0, len(near) - 1, 96).astype(int)]
-    attached = False
-    for p in near:
-        hits = vertical_hits(body.triangles, p[:2] + [1e-8, 2e-8])
-        if np.count_nonzero(hits > p[2] + 1e-7) % 2:
-            attached = True
-            break
-    return dict(pass_=bool(cavity and attached), cavity_open=bool(cavity),
-                min_cavity_depth_m=min(depths), handle_attached=attached,
-                reason="ok" if cavity and attached else "Inspect cavity or handle attachment")
+def kinematics(parts, joints, links=None):
+    """Return root-first rigid groups and edges in parent-before-child order."""
+    if not isinstance(joints, list):
+        raise ValueError("joints must be a list")
+    if not joints:
+        return {next(iter(parts)): list(parts)}, []
+    if links is None:
+        links = {key: [key] for key in parts}
+    if not isinstance(links, dict) or any(not isinstance(v, list) or k not in v
+                                          for k, v in links.items()):
+        raise ValueError("Each link must include its representative part")
+    members = [p for group in links.values() for p in group]
+    if len(members) != len(parts) or set(members) != set(parts):
+        raise ValueError("Links must partition all parts")
+    edges, children, names = {}, set(), set()
+    for raw in joints:
+        if not isinstance(raw, dict):
+            raise ValueError("Expected a joint dictionary")
+        name, parent, child = (raw.get(k) for k in ("name", "parent", "child"))
+        if not isinstance(name, str) or not name.strip() or name in names:
+            raise ValueError("Expected unique nonempty joint names")
+        if parent not in links or child not in links or child in children or child == parent:
+            raise ValueError(f"{name}: invalid parent or child")
+        if raw.get("type") not in ("hinge", "slide"):
+            raise ValueError(f"{name}: unsupported joint type")
+        edge = dict(name=name, parent=parent, child=child, type=raw["type"])
+        for key, size in (("axis", 3), ("origin", 3), ("range", 2)):
+            value = np.asarray(raw.get(key), dtype=float)
+            if value.shape != (size,) or not np.isfinite(value).all():
+                raise ValueError(f"{name}: invalid {key}")
+            edge[key] = value.tolist()
+        if abs(np.linalg.norm(edge["axis"]) - 1) > 1e-6 or edge["range"][0] >= edge["range"][1]:
+            raise ValueError(f"{name}: expected unit axis and increasing range")
+        if not edge["range"][0] <= 0 <= edge["range"][1]:
+            raise ValueError(f"{name}: limits must include the modeled zero pose")
+        for key in ("damping", "frictionloss"):
+            value = float(raw.get(key, 0))
+            if not np.isfinite(value) or value < 0:
+                raise ValueError(f"{name}: invalid {key}")
+            edge[key] = value
+        edges.setdefault(parent, []).append(edge)
+        children.add(child)
+        names.add(name)
+    roots = set(links) - children
+    if len(roots) != 1:
+        raise ValueError("Expected one root link")
+    order, ordered = [roots.pop()], []
+    for node in order:
+        for edge in edges.get(node, []):
+            order.append(edge["child"])
+            ordered.append(edge)
+    if len(order) != len(links):
+        raise ValueError("Disconnected cycle in joints")
+    return {k: links[k] for k in order}, ordered
 
 
-def rigid_body(model, density, volume):
-    import mujoco
-    body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "mug")
-    if body < 0:
-        return dict(pass_=False, reason="Missing rigid body")
-    mass = float(model.body_mass[body])
-    inertia = np.asarray(model.body_inertia[body], dtype=float)
-    finite = bool(np.isfinite([mass, *inertia]).all())
-    positive = finite and mass > 0 and bool(np.all(inertia > 0))
-    triangle = positive and bool(2 * inertia.max() <= inertia.sum() + 1e-10)
-    consistent = finite and math.isclose(mass, density * volume, rel_tol=1e-5, abs_tol=1e-9)
-    return dict(pass_=bool(positive and triangle and consistent), mass_kg=mass,
-                principal_inertia_kg_m2=inertia.tolist(), positive=bool(positive),
-                inertia_triangle=bool(triangle), density_volume_consistent=bool(consistent))
-
-
-def union_properties(body, handle, density):
-    """Integrate the union so the overlapping handle roots count only once."""
-    solid = trimesh.boolean.union([body, handle], engine="manifold", check_volume=True)
-    if not isinstance(solid, trimesh.Trimesh) or not solid.is_volume or solid.body_count != 1:
-        raise ValueError("Body/handle union is not a valid solid")
-    solid.density = density
-    props = solid.mass_properties
-    if not np.isfinite(np.r_[props["mass"], props["center_mass"],
-                              props["inertia"].ravel()]).all() or props["mass"] <= 0:
-        raise ValueError("Invalid union mass properties")
-    return float(solid.volume), props
-
-
-def author_mass(scene, body, handle, density):
-    volume, props = union_properties(body, handle, density)
-    tree = ET.parse(scene)
-    inertial = tree.find(".//body[@name='mug']/inertial")
-    inertial.set("mass", str(float(props["mass"])))
-    inertial.set("pos", " ".join(map(str, props["center_mass"])))
-    inertia = props["inertia"].ravel()[[0, 4, 8, 1, 2, 5]]
-    inertial.set("fullinertia", " ".join(map(str, inertia)))
-    tree.write(scene, encoding="utf8", xml_declaration=True)
-    return volume
+def load_ir(sample):
+    seed = sample.row["seed"]
+    ir = sample.generator.build(seed)
+    if isinstance(ir, tuple) and len(ir) == 3:
+        parts = dict(body=ir[0], handle=ir[1])
+        finishes = {k: sample.generator.finish(seed, k) for k in parts}
+        ir = dict(parts=parts, finishes=finishes, metadata=ir[2])
+    if not isinstance(ir, dict) or not isinstance(ir.get("metadata", {}), dict):
+        raise ValueError("Expected a dictionary IR and design metadata")
+    parts = ir.get("parts")
+    if not (isinstance(parts, dict) and parts and isinstance(ir.get("finishes"), dict)
+            and parts.keys() == ir["finishes"].keys()):
+        raise ValueError("Provide one finish per named part")
+    for name, m in parts.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Expected non-empty part names")
+        if not (isinstance(m, trimesh.Trimesh) and len(m.faces) and
+                np.isfinite(m.vertices).all() and m.is_watertight and m.is_volume):
+            raise ValueError(f"{name}: expected a watertight positive-volume mesh")
+    sample.parts = parts
+    sample.sites = validate_sites(ir.get("sites", {}))
+    sample.finishes = validate_finishes(ir["finishes"])
+    sample.links, sample.joints = kinematics(parts, ir.get("joints", []), ir.get("links"))
+    sample.owners = {p: k for k, group in sample.links.items() for p in group}
+    if sample.joints:
+        for name, site in sample.sites.items():
+            part = ir["sites"][name].get("part", next(iter(sample.links)))
+            if part not in parts:
+                raise ValueError(f"Unknown site part: {part}")
+            site["part"] = part
+        sample.link_props, sample.props = integrate_links(parts, sample.finishes, sample.links)
+        sample.row.update(joints=sample.joints, links=sample.links, link_properties=sample.link_props)
+    else:
+        sample.props = integrate(parts, sample.finishes)
+        sample.link_props = {next(iter(parts)): sample.props}
+    sample.row.update(metadata=ir.get("metadata", {}), sites=sample.sites,
+                      finishes=sample.finishes, mass_kg=sample.props["mass"],
+                      union_volume_m3=sample.props["volume"], mass_properties=sample.props)
 
 
 def _hull(points, cap=32):
@@ -138,188 +151,92 @@ def _hull(points, cap=32):
     return hull
 
 
-def _floor(body):
-    low, high = body.bounds
-    center = (low[:2] + high[:2]) / 2
-    hits = vertical_hits(body.triangles, center + [1e-7, 2e-7])
-    floor = float(hits[-1]) if len(hits) >= 2 else float(low[2] + .1 * (high[2] - low[2]))
-    return center, floor
+def _planar_support(mesh):
+    """Isolate a broad planar shelf above a near-convex support before CoACD.
 
-
-def _body_hulls(body):
-    low, high = body.bounds
-    height = float(high[2] - low[2])
-    center, floor = _floor(body)
-    vertices = np.asarray(body.vertices)
-    radial = np.linalg.norm(vertices[:, :2] - center, axis=1)
-    band = (vertices[:, 2] > floor + .02 * height) & (vertices[:, 2] < floor + .2 * height)
-    r_in = float(radial[band].min()) if band.any() else .8 * float(radial.max())
-    ring = np.linspace(0, 2 * np.pi, 24, endpoint=False)
-    disk = np.c_[center[0] + .98 * r_in * np.cos(ring),
-                 center[1] + .98 * r_in * np.sin(ring), np.full(24, floor)]
-    hulls = [("body_floor", _hull(np.r_[vertices[vertices[:, 2] <= floor + 1e-6], disk]))]
-    centers = body.triangles_center
-    keep = (centers[:, 2] > floor + 1e-4) & (np.abs(body.face_normals[:, 2]) < .7)
-    angle = np.mod(np.arctan2(*(centers[:, :2] - center).T[::-1]), 2 * np.pi)
-    sector = np.minimum((angle / (2 * np.pi) * 12).astype(int), 11)
-    level = (centers[:, 2] > (floor + high[2]) / 2).astype(int)
-    for s in range(12):
-        for b in range(2):
-            mask = keep & (sector == s) & (level == b)
-            if mask.any():
-                points = body.triangles[mask].reshape(-1, 3).copy()
-                points[:, 2] = np.maximum(points[:, 2], floor)
-                hulls.append((f"body_wall_{s}_{b}", _hull(points)))
-    return hulls
-
-
-def _handle_hulls(handle, groups=9):
-    centers = handle.triangles_center
-    low, high = handle.bounds
-    mid = (low + high) / 2
-    phi = np.arctan2(centers[:, 2] - mid[2], centers[:, 0] - mid[0])
-    lo, hi = phi.min(), phi.max()
-    index = np.clip(((phi - lo) / max(hi - lo, 1e-9) * groups).astype(int), 0, groups - 1)
-    return [(f"handle_arc_{g}", _hull(handle.triangles[index == g].reshape(-1, 3)))
-            for g in range(groups) if np.any(index == g)]
-
-
-def collision_hulls(body, handle):
-    hulls = [(label, mesh) for label, mesh in _body_hulls(body) + _handle_hulls(handle)
-             if mesh is not None and len(mesh.faces)]
-    if not any(label.startswith("handle_") for label, _ in hulls):
-        raise ValueError("Missing handle colliders")
-    if not 1 <= len(hulls) <= 35 or any(len(mesh.vertices) > 32 for _, mesh in hulls):
-        raise ValueError("Collision hull budget exceeded")
-    return hulls
-
-
-def collision_parts(scene, body, handle):
-    """Replace whole-part collisions with a floor disk, wall sectors and handle arcs.
-
-    Assumes an upright vessel with its handle on +X; check in the target simulator.
+    This prevents approximate cuts across the plane from raising the floor
+    of a recess. Skip hollow or strongly concave supports.
     """
-    scene = Path(scene)
-    tree = ET.parse(scene)
-    root = tree.getroot()
-    assets = root.find("asset")
-    mug = root.find(".//body[@name='mug']")
-    for geom in list(mug):
-        name = geom.get("name") or ""
-        if geom.tag == "geom" and (name in ("body_contact", "handle_contact")
-                                   or name.startswith("collision_")):
-            mug.remove(geom)
-    for mesh in list(assets):
-        if mesh.tag == "mesh" and (mesh.get("name") or "").startswith("collision_"):
-            assets.remove(mesh)
-    hulls = collision_hulls(body, handle)
-    for label, hull in hulls:
-        name = f"collision_{label}"
-        hull.export(str(scene.parent / (name + ".obj")), include_texture=False)
-        ET.SubElement(assets, "mesh", name=name, file=name + ".obj")
-        ET.SubElement(mug, "geom", name=name, type="mesh", mesh=name, mass="0",
-                      contype="1", conaffinity="1", group="3", rgba="0 0 0 0")
-    tree.write(scene, encoding="utf8", xml_declaration=True)
-    return len(hulls)
+    import manifold3d as md
+    mask = mesh.face_normals[:, 2] > .99999
+    if not mask.any():
+        return None
+    z, ids = np.unique(mesh.triangles_center[mask, 2].round(7), return_inverse=True)
+    areas = np.bincount(ids.ravel(), mesh.area_faces[mask])
+    plane = z[areas.argmax()]
+    if areas.max() < .12 * np.prod(mesh.extents[:2]) or not .005 < (plane - mesh.bounds[0, 2]) / mesh.extents[2] < .5:
+        return None
+    solid = md.Manifold(md.Mesh(np.array(mesh.vertices, np.float32), np.array(mesh.faces, np.uint32)))
+    offset = min(.001, .01 * mesh.extents[2])
+    _, below = solid.split_by_plane([0., 0., 1.], float(plane + offset))
+    # Separate the steep wall from its small transition fillet. Extend the
+    # cut boundary down to the support so adjacent shapes stay in contact.
+    cut = plane + 4 * offset
+    above, _ = solid.split_by_plane([0., 0., 1.], float(cut))
+    if not above.num_tri() or not below.num_tri() or below.genus() != 0 or len(below.decompose()) != 1:
+        return None
+    base = below.to_mesh().vert_properties[:, :3]
+    if below.volume() < .50 * trimesh.convex.convex_hull(base).volume:
+        return None
+    top = above.to_mesh()
+    vertices = top.vert_properties[:, :3].copy()
+    vertices[np.isclose(vertices[:, 2], cut, atol=1e-8), 2] = plane + offset
+    return base, trimesh.Trimesh(vertices, top.tri_verts, process=False)
 
 
-def collision_handle_opening(model, body, handle, size=128, min_fraction=.90, max_rays=800):
-    """Compare the mesh XZ handle hole with +Y MuJoCo rays against collision group 3."""
-    from PIL import Image, ImageDraw
-    from scipy import ndimage
-    low, high = handle.bounds
-    margin = .05 * float(max(high[0] - low[0], high[2] - low[2]))
-    x0, x1, z0, z1 = low[0] - margin, high[0] + margin, low[2] - margin, high[2] + margin
-    scale = (size - 1) / max(x1 - x0, z1 - z0)
-    image = Image.new("1", (int((x1 - x0) * scale) + 1, int((z1 - z0) * scale) + 1), 0)
-    draw = ImageDraw.Draw(image)
-    triangles = np.concatenate([body.triangles, handle.triangles])
-    pixels = np.stack([(triangles[..., 0] - x0) * scale, (z1 - triangles[..., 2]) * scale], -1)
-    for triangle in pixels.tolist():
-        draw.polygon([tuple(p) for p in triangle], fill=1, outline=1)
-    solid = np.array(image, dtype=bool)
-    labels, count = ndimage.label(~solid)
-    border = set(np.unique(np.r_[labels[0], labels[-1], labels[:, 0], labels[:, -1]]).tolist())
-    inner = [k for k in range(1, count + 1) if k not in border]
-    if not inner:
-        return dict(pass_=False, reason="No enclosed handle opening in mesh silhouette")
-    areas = ndimage.sum(np.ones_like(labels), labels, inner)
-    hole = labels == inner[int(np.argmax(areas))]
-    center = np.unravel_index(np.argmax(ndimage.distance_transform_edt(hole)), hole.shape)
-    rows, cols = np.nonzero(hole)
-    pick = np.linspace(0, len(rows) - 1, min(max_rays, len(rows))).astype(int)
-    rows, cols = np.r_[center[0], rows[pick]], np.r_[center[1], cols[pick]]
-    xs, zs = x0 + cols / scale, z1 - rows / scale
-    y0 = float(min(body.bounds[0, 1], low[1])) - .05
-    import mujoco
-    data = mujoco.MjData(model)
-    mujoco.mj_forward(model, data)
-    bid = model.body("mug").id
-    offset = np.asarray(data.xpos[bid])
-    rotation = np.asarray(data.xmat[bid]).reshape(3, 3)
-    direction = rotation @ np.array([0., 1., 0.])
-    groups = np.zeros(6, dtype=np.uint8)
-    groups[3] = 1
-    collision_ids = np.flatnonzero(model.geom_group == 3)
-    alpha = model.geom_rgba[collision_ids, 3].copy()
-    model.geom_rgba[collision_ids, 3] = 1
-    clear = []
-    try:
-        for x, z in zip(xs, zs):
-            geom = np.array([-1], dtype=np.int32)
-            point = offset + rotation @ np.array([x, y0, z])
-            clear.append(mujoco.mj_ray(model, data, point, direction, groups, 1, -1, geom) < 0)
-    finally:
-        model.geom_rgba[collision_ids, 3] = alpha
-    clear = np.asarray(clear, dtype=bool)
-    fraction = float(clear[1:].mean()) if len(clear) > 1 else 0.
-    center_clear = bool(clear[0])
-    ok = center_clear and fraction >= min_fraction
-    return dict(pass_=bool(ok), mesh_hole_area_m2=float(hole.sum() / scale ** 2),
-                preserved_fraction=fraction, center_clear=center_clear,
-                center_xz=[float(xs[0]), float(zs[0])], rays=int(len(clear)),
-                min_fraction=min_fraction,
-                reason="ok" if ok else "Collision hulls block the handle opening")
+def _contact_groups(parts, finishes, owners=None):
+    """Coalesce only identical physics when separate proxies cannot fit."""
+    grouped = {}
+    for name, part in parts.items():
+        f = finishes[name]
+        key = (owners[name] if owners else None, float(f["density_kg_m3"]), *(tuple(f[k]) for k in ("friction", "solref", "solimp")))
+        grouped.setdefault(key, []).append((name, part))
+    if len(grouped) > 32:
+        raise ValueError("More than 32 distinct contact materials exceed the collision budget")
+    result = {}
+    for items in grouped.values():
+        name, mesh = items[0]
+        if len(items) > 1:
+            mesh = trimesh.boolean.union([m for _, m in items], engine="manifold")
+        result[name] = mesh
+    return result
 
 
-def collision_cavity(model, body):
-    """Check the compiled MuJoCo collision meshes along central vertical rays."""
-    low, high = body.bounds
-    center = (low[:2] + high[:2]) / 2
-    radius = float(np.min(high[:2] - low[:2]) / 2)
-    import mujoco
-    data = mujoco.MjData(model)
-    mujoco.mj_forward(model, data)
-    mug = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "mug")
-    offset = np.asarray(data.xpos[mug])
-    rotation = np.asarray(data.xmat[mug]).reshape(3, 3)
-    groups = np.zeros(6, dtype=np.uint8)
-    groups[3] = 1
-    # MuJoCo ray queries skip fully transparent geoms. Make only the collision
-    # group visible for this query and restore it before rendering.
-    collision_ids = np.flatnonzero(model.geom_group == 3)
-    alpha = model.geom_rgba[collision_ids, 3].copy()
-    model.geom_rgba[collision_ids, 3] = 1
-    distances, errors = [], []
-    triangles = body.triangles
-    try:
-        samples = [(0.013, .017)] + [(r * np.cos(a), r * np.sin(a))
-                  for r in (.35, .65) for a in np.linspace(.13, 2 * np.pi + .13, 8, endpoint=False)]
-        for dx, dy in samples:
-            xy = center + radius * np.array([dx, dy])
-            local = np.array([*xy, high[2] + .05])
-            point = offset + rotation @ local
-            geom = np.array([-1], dtype=np.int32)
-            distance = mujoco.mj_ray(model, data, point, rotation @ np.array([0., 0., -1.]),
-                                     groups, 1, -1, geom)
-            distances.append(None if distance < 0 else float(distance - .05))
-            hits = vertical_hits(triangles, xy)
-            errors.append(None if distance < 0 or not len(hits) else
-                          abs(float(distance - (high[2] + .05 - hits[-1]))))
-    finally:
-        model.geom_rgba[collision_ids, 3] = alpha
-    tolerance = max(.002, .02 * float(high[2] - low[2]))
-    ok = all(d is not None and .2 * (high[2] - low[2]) <= d <= high[2] - low[2] + .001
-             for d in distances) and all(e is not None and e <= tolerance for e in errors)
-    return dict(pass_=bool(ok), sampled_depth_m=distances, surface_error_m=errors,
-                tolerance_m=tolerance)
+def collision_hulls(parts, finishes=None, owners=None):
+    """Split concave parts independently so each collider retains its material."""
+    import coacd
+    if len(parts) > 32:
+        if finishes is None:
+            raise ValueError("Grouping more than 32 parts requires contact properties")
+        parts = _contact_groups(parts, finishes, owners)
+    coacd.set_log_level("off")
+    weights = np.array([0 if m.is_convex else np.sqrt(m.area) for m in parts.values()])
+    budget = np.ones(len(parts), dtype=int)
+    if weights.sum():
+        extra = (32 - len(parts)) * weights / weights.sum()
+        budget += np.floor(extra).astype(int)
+        remainder = np.argsort(-(extra % 1))[:32 - budget.sum()]
+        budget[remainder] += 1
+    result = []
+    for (name, mesh), limit in zip(parts.items(), budget):
+        if mesh.is_convex:
+            chunks = [mesh.vertices]
+        else:
+            split = _planar_support(mesh) if limit > 1 else None
+            if split:
+                base, mesh = split
+            source = coacd.Mesh(np.array(mesh.vertices, dtype=float), np.array(mesh.faces, dtype=np.int32))
+            chunks = [v for v, _ in coacd.run_coacd(
+                source, threshold=.06, max_convex_hull=int(limit) - int(bool(split)), preprocess_mode="off",
+                resolution=1000, mcts_nodes=6, mcts_iterations=12, mcts_max_depth=2,
+                decimate=True, max_ch_vertex=32, seed=0)]
+            if split:
+                chunks.append(base)
+        if not chunks or len(chunks) > limit:
+            raise ValueError(f"CoACD exceeded the hull budget for {name}")
+        for vertices in chunks:
+            hull = _hull(vertices)
+            if hull is None or not hull.is_volume or len(hull.vertices) > 32:
+                raise ValueError(f"Invalid convex decomposition for {name}")
+            result.append((name, hull))
+    return result

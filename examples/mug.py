@@ -200,7 +200,16 @@ def build(seed: int):
         "root_separation_m": separation,
         "color_rgba": list(color),
     }
-    return body, handle, params
+    hc = handle.bounds.mean(axis=0)
+    band = handle.vertices[np.abs(handle.vertices[:, 2] - hc[2]) < .04 * handle.extents[2]]
+    outer = band[band[:, 0] >= band[:, 0].max() - 2 * stock - 1e-6]
+    grip = (outer.min(axis=0) + outer.max(axis=0)) / 2
+    sites = dict(bottom_center=dict(pos=[0, 0, 0]), rim_center=dict(pos=[0, 0, float(body.bounds[1, 2])]),
+                 handle_center=dict(pos=hc.tolist()),
+                 handle_grasp_axis=dict(pos=grip.tolist(), xyaxes=[1, 0, 0, 0, 0, 1]))
+    return dict(parts={"body": body, "handle": handle},
+                finishes={part: finish(seed, part) for part in ("body", "handle")},
+                sites=sites, metadata=params, joints=[])
 
 import json
 

@@ -1,29 +1,114 @@
 # Asset-Loop-Plugin
 
-宿主 Coding Agent 负责分析参考图、编写生成器、评估反馈和修订源码。工作流与生成器契约见 [SKILL.md](SKILL.md)。本插件无需模型账号。当前适配直立带把手的容器。
+Asset-Loop-Plugin generates and validates multi-part rigid bodies and articulated assets. A coding agent analyzes reference images and iterates on a procedural generator. The CLI retrieves references, evaluates samples, and exports assets. See [SKILL.md](SKILL.md) for the agent workflow.
 
-## 安装和使用
+## Quick start
 
-在仓库根目录使用 Python 3.10 及以上版本。基础安装支持纯几何检查。可选依赖组为 mujoco、isaac_usd 和 dual。安装双后端后可执行以下命令。
+Run these commands from the repository root with Python 3.10 or later. The base package supports geometry checks. Install the `mujoco`, `isaac_usd`, or `dual` extra for the corresponding backend.
 
-~~~sh
+```sh
 python -m pip install -e ".[dual]"
 asset-loop inspect
-asset-loop fetch-refs --category mug --queries "stoneware mug,glass mug" --count 8 --out runs/refs
-asset-loop eval --generator examples/mug.py --backend geometry_only --count 3 --out runs/shape
-asset-loop eval --generator examples/mug.py --backend dual --count 3 --out runs/preview
-asset-loop export --generator examples/mug.py --count 3 --out runs/library
-~~~
+asset-loop fetch-refs --category hammer --queries "claw hammer,wooden handle hammer" --count 8 --out runs/refs
+asset-loop eval --generator examples/hammer.py --backend geometry_only --count 3 --out runs/geometry
+asset-loop eval --generator examples/hammer.py --count 1 --multiview --out runs/tool
+asset-loop eval --generator examples/mug.py --profile handled_vessel --count 3 --out runs/preview
+asset-loop export --generator examples/hammer.py --backend dual --count 3 --out runs/library
+```
 
-源码目录中也可以用 `python -m asset_loop`。每次使用空输出目录。子进程与宿主共享权限，请在隔离环境中评测未经信任的源码。无显示器 Linux 默认使用 OSMesa，需要对应的系统库，也可设置 MUJOCO_GL=egl。
+You can also run `python -m asset_loop`. Use a fresh, empty output directory for each run. Reference searches retry with exponential backoff on rate limits and busy responses. Sibling output directories share `.commons_cache/`.
 
-CLI 的 stdout 为单个 JSON 对象。命令错误返回非零退出码。评测完成后比较 passed 与 total，按 feedback.json 的失败项和 results.json 的完整记录迭代。资产路径相对于本轮输出目录。mujoco 与 dual 评测额外写出 overview.jpg。export 跳过渲染，manifest.json 的 assets 只列通过的资产，失败项可在 results.json 中排查。
+Each command writes one JSON object to stdout. Command errors return a nonzero exit code. Compare `passed` with `total` even if the command succeeds. Read `feedback.json` for failure summaries and `results.json` for individual samples. Export skips rendering and lists only passing assets in `manifest.json`.
 
-geometry_only 只检查几何并输出 OBJ 和元数据。isaac_usd 直接使用联集质量、主惯量及局部凸包写出 OpenUSD 并校验 Schema，不运行 Isaac Sim。dual 在 MuJoCo 门禁通过后从同一模型导出 USD。运行 `python scripts/smoke.py` 可离线检查示例。
+Generators run in a subprocess. Use an external sandbox for untrusted code.
 
-## 在 MuJoCo 场景中复用
+## Generator contract
 
-双后端通过验收的每个样本的 `models/assets/0000/` 等目录包含纯资产 `asset.xml`、所需 OBJ、测试场景 `scene.xml`、`metadata.json` 和 `asset.usdc`。复制资产时保留 OBJ 相对路径。直接加载纯资产时物体固定在局部原点。下例使用 MuJoCo 3.17 的 MjSpec 接入两个自由刚体。
+Implement `build(seed: int) -> dict`. The same seed must produce the same asset. See the [three-material hammer](examples/hammer.py) and [handled vessel](examples/mug.py), or save this single-part example as `generator.py`.
+
+```python
+import trimesh
+
+def build(seed):
+    block = trimesh.creation.box(extents=[.08, .04, .02])
+    block.apply_translation([0, 0, .01])
+    finish = dict(material="wood", rgba=[.6, .4, .25, 1], metallic=0, roughness=.65,
+                  specular=.3, shininess=.35, density_kg_m3=680,
+                  friction=[.55, .005, .0001], solref=[.006, 1],
+                  solimp=[.95, .99, .001, .5, 2])
+    return dict(parts={"block": block}, finishes={"block": finish},
+                sites={"top": {"pos": [0, 0, .02], "xyaxes": [1, 0, 0, 0, 1, 0]}},
+                metadata={"category": "block"}, joints=[])
+```
+
+| Field | Requirement |
+|---|---|
+| `parts` | Map nonempty names to watertight, positive-volume `trimesh.Trimesh` objects. Use meters and Z up. The plugin preserves the origin and pose. The solid union of parts within each rigid link must be connected. |
+| `finishes` | Match the keys in `parts`. Set density, PBR properties, and contact parameters per part. Use a `solref` time constant of at least 0.004 s. List sliding, torsional, and rolling friction in that order. |
+| `sites` | Map names to semantic points. Supply three finite coordinates in `pos`. Optional `xyaxes` gives the orthonormal X and Y axes in order. See `sites` and `part_ids` in `metadata.json` for exported MJCF names and part IDs. |
+| `metadata` | Store JSON-serializable design parameters here. Keep `joints` and `links` at the top level. |
+
+For a single rigid body, the first part in declaration order owns any overlap. Manifold subtracts occupied volume from later parts. The plugin integrates each remaining volume at its assigned density and combines inertia tensors using the parallel-axis theorem. Fully covered parts raise an error. Mesh resolution and floating-point precision in Boolean operations limit accuracy. Legacy two-part tuples with a `finish(seed, part)` function remain supported.
+
+## Kinematic tree
+
+Omit `joints` or set `joints=[]` for a single rigid body. With joints, each part defaults to a separate link. To group parts that move together, define `links`, for example `{"case": ["case", "wall"], "lid": ["lid", "knob"]}`. Name each group after one of its parts and include each part exactly once. Within each link, list order determines ownership of overlaps. The plugin computes mass, center of mass, and inertia separately for each link. Avoid interpenetration between links at the zero pose.
+
+```python
+joints = [dict(name="open", parent="case", child="lid", type="hinge",
+               origin=[0, 0.07, 0.08], axis=[-1, 0, 0], range=[0, 1.6],
+               damping=0.05, frictionloss=0.01)]
+```
+
+- Give each joint in the top-level `joints` list a unique name. `parent` and `child` are representative part names.
+- Keep the tree connected and acyclic with a single root. Give each child link exactly one parent joint.
+- Express all meshes, sites, and joints in link-local frames that coincide at the zero pose, Z-up, in meters.
+- Set `origin` as the anchor in the parent frame and `axis` as a unit vector. `range` must be increasing and include the modeled zero pose.
+- Use radians for `hinge` and meters for `slide`.
+- Optional `damping` and `frictionloss` are non-negative, default to 0, and take effect in MJCF.
+- Attach a site to a part with `part`. Sites attach to the root by default.
+
+MuJoCo fixes the root in `asset.xml` and frees it in `scene.xml` for the standard physics tests. For articulated assets, `joint_sweep` fixes the root and smoothly drives each joint to its lower limit, upper limit, and back. It checks actual endpoints, simulation warnings, numerical stability, and penetration between nonadjacent links.
+
+OpenUSD stores each link as a separate rigid body. It uses local joint frames for arbitrary axes and converts revolute limits to degrees. The USD-only backend validates joint schemas without running the dynamic sweep.
+
+```sh
+asset-loop eval --generator examples/drawer.py --backend dual --count 1 --multiview --out runs/drawer-01
+asset-loop eval --generator examples/hinged_box.py --backend dual --count 1 --multiview --out runs/box-01
+```
+
+## Backends and acceptance
+
+| Backend | Checks and outputs |
+|---|---|
+| `geometry_only` | Check geometry, connectivity, mass, and inertia. Write OBJ files and metadata without a simulator. Available only for `eval`. |
+| `mujoco` | Validate compiled bodies and colliders. Run a table drop, side push, and 30° tilted release at both 1 ms and 2 ms. The tilted release must remain numerically valid. Recovery to upright is reported separately. |
+| `isaac_usd` | Write USDC directly. Check `UsdPhysics`, mass, principal moments of inertia, collisions, and `UsdPreviewSurface` material bindings. This backend does not run Isaac Sim. |
+| `dual` (default) | Run MuJoCo checks before exporting USD. Both backends share mass properties, collision geometry, and materials. |
+
+On headless Linux, set `MUJOCO_GL=osmesa` or `MUJOCO_GL=egl`.
+
+CoACD decomposes concave parts. Convex parts use their convex hull directly. Each asset allows up to 32 hulls with at most 32 vertices each. These approximations can obscure small grooves. Above 32 parts, parts on the same link with identical density and contact parameters may share a collider. Visuals and mass remain separate per part. More than 32 distinct physical material groups trigger an error.
+
+MuJoCo uses `contype=1`, `conaffinity=1`, and `condim=6`. USD uses the sliding friction coefficient for both static and dynamic friction.
+
+## Probes and views
+
+Choose a `--profile` for `eval` or `export`.
+
+- `rigid_general` (default) runs the standard checks.
+- `open_vessel` adds top-down cavity sampling.
+- `handled_vessel` also checks for a through-hole along +Y. The center must be clear and at least 90% of sampled clearance must remain.
+
+Cavity and hole checks target `body` and `handle`, respectively. Each falls back to the first part if its key is missing. Add built-in checks with `--probes cavity:shell,through_hole:ring,part_attachment`. This option cannot disable standard checks. Probes inspect source meshes during geometry validation, compiled colliders in MuJoCo, and the hulls supplied to the USD exporter.
+
+Use `--task-probes path/to/task_probes.py` only for explicit downstream requirements. Both commands record `task_checks` separately. Task results leave the standard pass count and manifest membership unchanged. With task probes enabled, each manifest entry includes a boolean `task_passed`. See [the task probe contract](SKILL.md#5-task-probes-optional).
+
+For `mujoco` and `dual`, `eval` renders one view by default. Add `--multiview` to frame the asset using its bounding sphere and render front, back, and top views. Find paths in the `views` field of `results.json`. The overview shows the first 12 assets. Revise the generator using images and feedback, then retest with held-out seeds.
+
+## Reuse in MuJoCo scenes
+
+Each passing `dual` sample has a directory such as `models/assets/0000/` containing the standalone asset `asset.xml`, the required OBJ files, the test scene `scene.xml`, `metadata.json`, and `asset.usdc`. Preserve OBJ relative paths when copying assets. Loading the standalone asset directly fixes the object at the local origin. The example below uses `MjSpec` in MuJoCo 3.17 to attach two free rigid bodies.
 
 ```python
 from pathlib import Path
@@ -32,7 +117,7 @@ import mujoco
 
 path = Path("runs/preview/models/assets/0000/asset.xml").resolve()
 meta = json.loads(path.with_name("metadata.json").read_text(encoding="utf8"))
-parent = mujoco.MjSpec()  # 实际使用时可以换成机器人场景
+parent = mujoco.MjSpec()  # Replace with a robot scene in practice
 children = []
 for i in range(2):
     child = mujoco.MjSpec.from_file(str(path))
@@ -47,23 +132,22 @@ mujoco.mj_forward(model, data)
 print(data.site("cup0_" + meta["sites"]["rim_center"]["name"]).xpos)
 ```
 
-也可从 `asset_loop` 导入 `assembly`，使用 `assembly.build_scene` 创建 XML 测试外壳，或用 `assembly.add_instance` 向已有 XML 添加实例。此接口用传入的 prefix 替换资产前缀。MjSpec.attach 会在资产前缀前追加实例前缀。测试场景生成后独立保存，修改资产后需重新组装。
+- Import `assembly` from `asset_loop`. Use `assembly.build_scene` to create an XML test harness or `assembly.add_instance` to add instances to existing XML.
+- This interface replaces the asset prefix with the supplied `prefix`. `MjSpec.attach` prepends the instance prefix to the asset prefix.
+- Generated test scenes are saved independently. Reassemble after modifying the asset.
+- Reported `scene`, `asset`, and `usd.path` values are POSIX paths relative to the directory containing `results.json`. Copy the whole run directory when relocating.
+- USD export handles a single asset by default. For multiple instances, select one cup with `body_name` and give it a separate output path.
 
-报告的 scene、asset、usd.path 均为相对于 results.json 所在目录的 POSIX 路径。迁移时复制整个轮次目录。USD 导出默认处理单件资产，多实例时通过 body_name 选择一个杯体并指定独立的输出路径。
+## Tests and attribution
 
-四个隐藏 site 位于第 4 组。杯底、杯口和把手中心来自局部几何，抓取轴位置取把手中段估计值，局部 X 轴朝把手外侧。metadata.json 中的 handle_grasp_axes 与 MJCF xyaxes 一致，前后三个数分别表示 site 的 X 和 Y 轴在杯体局部坐标系中的方向，Z 轴由叉乘得到。世界姿态请读 data.site_xmat。实际夹爪位姿需要下游规划。碰撞类使用 1/1 掩码和 condim 6，接触结果也取决于另一接触体的参数。材质在 MJCF 和 USD 中共享 metallic 和 roughness，渲染效果取决于渲染器。
+Run `python -m unittest discover -s tests -v` and `python scripts/smoke.py`. Grasping and hanging are optional tasks and do not count toward the standard checks. Calibrate the example density and contact parameters to real materials. See [NOTICE.md](NOTICE.md) for sources and licenses.
 
-## 验收范围
+The optional pick-and-place experiment uses the DexJoCo Panda arm model and adds finger actuators and a table in memory. Run `python scripts/panda_pick.py <panda_hand.xml> <asset.xml>`. It grips the cup rim from above, lifts, translates 50 mm horizontally, and releases. All of the following conditions must hold.
 
-- 通用物理检查包含质量、惯量、碰撞及 1 ms、2 ms 步长下的落桌和侧推。正值格式 solref 的时间常数至少为 4 ms。测试地板单独使用 solref 为 0.006 和 1。
-- 另以 2 ms 步长从 30° 释放，最低点距桌面 12 mm。数值异常计入失败，能否恢复直立单独报告。
-- 容器检查包含开放容腔、把手连接和碰撞容腔采样。把手的 XZ 投影孔洞中心必须畅通，沿 Y 的采样射线至少 90% 畅通。这是项目内的近似阈值。局部凸包仍可能侵入靠近杯壁的区域。
-- USD 路由导出 `asset.usdc`，检查刚体、质量、惯量、碰撞和材质绑定。
-
-挂杆、抓取等任务目前不作为默认验收。局部凸包、容腔采样及摩擦值是近似模型，需要按品类和接触材料校准。基础检查通过并不代表完成 NVIDIA SimReady 全量认证。当前适配器只支持带把手的容器，扩展其他品类需要增加相应接口和检查。
-
-来源与许可见 [NOTICE.md](NOTICE.md)。
-
-运行 `python -m unittest discover -s tests -v` 可检查双实例接触、MjSpec 接入、把手封堵、材质和质量等行为。
-
-可选抓放实验使用 DexJoCo 的 Panda 机械臂模型，在内存中加入手指驱动器和桌面。运行 `python scripts/panda_pick.py <panda_hand.xml> <asset.xml>`，从上方夹持杯沿，抬升并横移 50 mm 后松开。通过条件包括抬升超过 70 mm、抬升和搬运采样时双指接触、释放后接触桌面、水平误差小于 20 mm、高度误差小于 10 mm、倾角小于 10° 且无仿真警告。
+- The cup rises more than 70 mm.
+- Both fingers touch the cup at each sampled point during lifting and transport.
+- The object contacts the table after release.
+- Horizontal error is under 20 mm.
+- Height error is under 10 mm.
+- Tilt is under 10°.
+- No simulation warnings occur.

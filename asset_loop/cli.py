@@ -110,6 +110,11 @@ def cmd_fetch_refs(args):
 def _run_worker(args, command):
     if command == "export" and args.backend == "geometry_only":
         raise CliError("usage_error", "geometry_only backend is only supported for eval", 2)
+    if getattr(args, "multiview", False) and args.backend not in RENDER_BACKENDS:
+        raise CliError("usage_error", "--multiview needs mujoco or dual", 2)
+    for entry in args.probes.split(",") if args.probes else ():
+        if entry.partition(":")[0] not in {"cavity", "through_hole", "part_attachment"}:
+            raise CliError("usage_error", f"Unknown probe {entry}", 2)
     generator = args.generator.resolve()
     if not generator.is_file():
         raise CliError("generator_not_found", f"generator not found: {generator}")
@@ -121,7 +126,10 @@ def _run_worker(args, command):
     cmd = [
         sys.executable, "-m", "asset_loop.runner", args.backend, str(generator),
         str(args.count), str(out), str(args.seed_start), command,
+        args.profile, args.probes, str(int(getattr(args, "multiview", False))),
     ]
+    if args.task_probes is not None:
+        cmd.extend(["--task-probes", str(args.task_probes.resolve())])
     try:
         proc = subprocess.run(cmd, stdout=sys.stderr, env=env)
     except OSError as exc:
@@ -150,6 +158,8 @@ def _run_worker(args, command):
         "feedback_path": str(feedback_path),
         "top_failures": feedback.get("top_failures", []),
     }
+    if "task_checks" in feedback:
+        result["task_checks"] = {k: feedback["task_checks"][k] for k in ("passed", "total")}
     return out, result
 
 
@@ -203,6 +213,12 @@ def build_parser():
         p_run.add_argument("--count", type=_positive_int, required=True)
         p_run.add_argument("--out", type=Path, required=True)
         p_run.add_argument("--seed-start", type=int, default=311)
+        p_run.add_argument("--profile", choices=("rigid_general", "open_vessel", "handled_vessel"),
+                           default="rigid_general")
+        p_run.add_argument("--task-probes", type=Path, help="Optional trusted Python module with check(sample)")
+        p_run.add_argument("--probes", default="", help="Comma-separated probe[:part] entries")
+        if name == "eval":
+            p_run.add_argument("--multiview", action="store_true")
         p_run.set_defaults(func=func)
     return parser
 

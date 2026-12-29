@@ -96,13 +96,13 @@ class InspectTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=MODULE_ROOT) as tmp, redirect_stdout(stdout), \
                 patch("asset_loop.research.fetch", side_effect=[api, bytes.fromhex("ffd8ff")]):
             code = main(["fetch-refs", "--category", "mug", "--queries", "glass,clay",
-                         "--count", "1", "--out", tmp])
+                         "--count", "1", "--out", str(Path(tmp) / "refs")])
             self.assertEqual(code, 0)
             payload = json.loads(stdout.getvalue())
             index = json.loads(Path(payload["index_path"]).read_text(encoding="utf8"))
             self.assertEqual(index["records"][0]["license"], "CC BY 4.0")
             self.assertEqual(payload["files"], ["ref_000.jpg"])
-            self.assertTrue((Path(tmp) / payload["files"][0]).is_file())
+            self.assertTrue((Path(tmp) / "refs" / payload["files"][0]).is_file())
 
 
     def test_reference_filters_and_query_delay(self):
@@ -121,7 +121,7 @@ class InspectTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=MODULE_ROOT) as tmp, (
             patch("asset_loop.research.fetch", side_effect=replies)
         ) as fetch, patch("asset_loop.research.time.sleep") as sleep:
-            rows = collect(["first", "second", "unused"], tmp, count=1)
+            rows = collect(["first", "second", "unused"], Path(tmp) / "refs", count=1)
             self.assertEqual([r["title"] for r in rows], ["Mug"])
             self.assertEqual(fetch.call_count, 3)
             sleep.assert_called_once_with(0.5)
@@ -225,6 +225,24 @@ class EvalRouteTests(unittest.TestCase):
             self.assertFalse(Path(rel).is_absolute(), rel)
             self.assertTrue((out / rel).exists(), rel)
 
+    def test_three_material_multiview(self):
+        import mujoco
+        from pxr import Usd, UsdPhysics
+        out = self.tmp / "hammer"
+        proc, payload = run_cli("eval", "--generator", MUG.with_name("hammer.py"),
+                                "--probes", "part_attachment", "--multiview", "--count", 1, "--out", out)
+        self.assertEqual(proc.returncode, 0, payload)
+        self.assertEqual(payload["passed"], 1)
+        row = json.loads((out / "results.json").read_text())[0]
+        self.assertEqual(set(row["views"]), {"front", "back", "top"})
+        self.assertTrue(all((out / p).is_file() for p in row["views"].values()))
+        model = mujoco.MjModel.from_xml_path(str(out / row["asset"]))
+        self.assertEqual(model.nsite, 3)
+        self.assertEqual(len(set(model.geom_friction[model.geom_group == 3, 0])), 3)
+        stage = Usd.Stage.Open(str(out / row["usd"]["path"]))
+        mats = [UsdPhysics.MaterialAPI(p) for p in stage.Traverse() if p.HasAPI(UsdPhysics.MaterialAPI)]
+        self.assertEqual(len({m.GetDensityAttr().Get() for m in mats}), 3)
+
     def test_noisy_generator_stdout_is_json(self):
         noisy = self.tmp / "noisy_mug.py"
         noisy.write_text(
@@ -233,7 +251,6 @@ class EvalRouteTests(unittest.TestCase):
                 import runpy
                 print("noise at import")
                 globals().update({{k: v for k, v in runpy.run_path({str(MUG)!r}).items() if not k.startswith("__")}})
-                del finish
                 assert "mujoco" not in __import__("sys").modules
                 assert "pxr" not in __import__("sys").modules
                 print("more noise")

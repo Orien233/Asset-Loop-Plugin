@@ -1,7 +1,5 @@
-"""Split a materialized mug scene into a standalone asset.xml and a test wrapper."""
+"""Standalone rigid assets and multi-instance MJCF assembly."""
 import copy
-import hashlib
-import json
 import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -9,7 +7,6 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-CONTACT = ("friction", "solref", "solimp", "condim", "margin", "gap", "priority")
 STAGE = ('<mujoco model="test"><worldbody><geom name="floor" solref=".006 1" type="plane" size="0 0 .1" '
          'contype="1" conaffinity="1"/><light pos="0 0 3" dir="0 0 -1" directional="true"/>'
          '</worldbody></mujoco>')
@@ -17,10 +14,6 @@ STAGE = ('<mujoco model="test"><worldbody><geom name="floor" solref=".006 1" typ
 
 def fmt(values):
     return " ".join(f"{float(v):.10g}" for v in values)
-
-
-def vec(el, key="pos"):
-    return np.array([float(v) for v in el.get(key, "0 0 0").split()])
 
 
 def rename(node, old, new):
@@ -54,6 +47,12 @@ def add_instance(root, asset_path, out_dir, prefix, pos=(0, 0, 0), free=False, n
     body = src.find("worldbody/body")
     body.set("name", name or prefix + "body")
     body.set("pos", fmt(pos))
+    angle = compiler.get("angle", "degree") if compiler is not None else "degree"
+    source = src.find("compiler")
+    if source is not None and source.get("angle") == "radian" and angle == "degree":
+        for joint in body.iter("joint"):
+            if joint.get("type") == "hinge":
+                joint.set("range", fmt(np.degrees(np.array(joint.get("range").split(), float))))
     if free:
         body.insert(0, ET.Element("freejoint", name=prefix + "free"))
     root.find("worldbody").append(body)
@@ -96,104 +95,66 @@ def outer_grasp(handle, center, out):
     return (outer.min(axis=0) + outer.max(axis=0)) / 2
 
 
-def split_asset(scene, seed, body, handle):
-    """Finalize the private scene_io template. Use add_instance for robot scenes."""
-    scene = Path(scene).resolve()
-    folder = scene.parent
-    root = ET.parse(scene).getroot()
-    mug = root.find(".//body[@name='mug']")
-    digest = hashlib.sha256(ET.tostring(root.find("asset")))
-    digest.update(ET.tostring(root.find("default")))
-    for mesh in (body, handle):
-        digest.update(np.ascontiguousarray(mesh.vertices, dtype="<f8").tobytes())
-        digest.update(np.ascontiguousarray(mesh.faces, dtype="<i8").tobytes())
-    p = f"mug_{int(seed)}_{digest.hexdigest()[:10]}_"
-    lo, hi = np.asarray(body.bounds, dtype=float)
-    hlo, hhi = np.asarray(handle.bounds, dtype=float)
-    origin = np.zeros(3)
-    hc = (hlo + hhi) / 2
-    offset = hc[:2] - origin[:2]
-    axis = int(np.argmax(np.abs(offset)))
-    sign = 1.0 if offset[axis] >= 0 else -1.0
-    out = np.zeros(3)
-    out[axis] = sign
-    grasp = outer_grasp(handle, hc, out)
-    xyaxes = np.r_[out, 0., 0., 1.]
-    sites = dict(bottom_center=origin, rim_center=np.r_[origin[:2], hi[2]],
-                 handle_center=hc, handle_grasp_axis=grasp)
-
-    compiler = root.find("compiler")
-    meshdir = folder / (compiler.get("meshdir", "") if compiler is not None else "")
-    rootdef = root.find("default/default/geom")
-    contact = {k: rootdef.get(k) for k in CONTACT if rootdef is not None and rootdef.get(k)}
-    contact.update(contype="1", conaffinity="1", condim="6", group="3")
-
-    xml = ET.Element("mujoco", model=p)
-    outer = ET.SubElement(xml, "default")
-    ET.SubElement(ET.SubElement(outer, "default", {"class": p + "collision"}), "geom", contact)
+def split_asset(sample):
+    from .mass import principal
+    folder = sample.directory
+    prefix = sample.meta["prefix"]
+    xml = ET.Element("mujoco", model=prefix)
+    defaults = ET.SubElement(xml, "default")
     assets = ET.SubElement(xml, "asset")
-    names = {}
-    for el in list(root.find("asset")):
-        if el.tag in ("mesh", "material"):
-            el = copy.deepcopy(el)
-            names[el.get("name")] = p + el.get("name")
-            el.set("name", names[el.get("name")])
-            if el.get("file"):
-                rel = os.path.relpath((meshdir / el.get("file")).resolve(), folder)
-                el.set("file", Path(rel).as_posix())
-            assets.append(el)
-    new = ET.SubElement(ET.SubElement(xml, "worldbody"), "body", name=p + "body")
-    for i, el in enumerate(mug):
-        if el.tag in ("joint", "freejoint"):
-            continue
-        el = copy.deepcopy(el)
-        if el.tag in ("geom", "site", "inertial", "body"):
-            el.set("pos", fmt(vec(el) - origin))
-        for key in ("mesh", "material"):
-            if el.get(key) in names:
-                el.set(key, names[el.get(key)])
-        if el.tag == "geom":
-            if el.get("contype") == "0" and el.get("conaffinity") == "0":
-                el.set("name", p + (el.get("name") or f"visual_{i}"))
-            else:
-                for key in CONTACT + ("contype", "conaffinity", "group"):
-                    el.attrib.pop(key, None)
-                el.set("class", p + "collision")
-                el.set("name", p + (el.get("name") or f"collision_{i}"))
-        elif el.get("name"):
-            el.set("name", p + el.get("name"))
-        new.append(el)
-    for key, pos in sites.items():
-        attrs = dict(name=p + key, pos=fmt(pos - origin), size=".004", group="4", rgba="0 0 0 0")
-        if key == "handle_grasp_axis":
-            attrs["xyaxes"] = fmt(xyaxes)
-        ET.SubElement(new, "site", attrs)
-    asset_path = folder / "asset.xml"
-    ET.ElementTree(xml).write(asset_path, encoding="utf8", xml_declaration=True)
-    mujoco.MjModel.from_xml_path(str(asset_path))
-
-    stage = copy.deepcopy(root)
-    for tag in ("default", "asset"):
-        for el in stage.findall(tag):
-            stage.remove(el)
-    world = stage.find("worldbody")
-    world.remove(world.find("body[@name='mug']"))
-    floor = world.find("geom[@name='floor']")
-    if floor is not None:
-        floor.set("contype", "1")
-        floor.set("conaffinity", "1")
-        floor.set("friction", floor.get("friction", "1 .005 .0001"))
-    build_scene(asset_path, scene, [dict(prefix="", pos=vec(mug) + origin, free=True, name="mug")], stage)
-
-    span = hi - lo
-    meta = dict(prefix=p, seed=int(seed), asset="asset.xml", body=p + "body",
-                collision_class=p + "collision",
-                sites={k: dict(name=p + k, pos=(v - origin).tolist()) for k, v in sites.items()},
-                handle_grasp_axes=xyaxes.tolist(), handle_axis=out.tolist(), mass_kg=float(new.find("inertial").get("mass")),
-                dimensions=dict(height_m=float(max(hi[2], hhi[2]) - lo[2]),
-                                body_width_m=float(span[0]), body_depth_m=float(span[1]),
-                                overall_xyz_m=(np.maximum(hi, hhi) - np.minimum(lo, hlo)).tolist(),
-                                handle_reach_m=float(abs((hhi if sign > 0 else hlo)[axis]
-                                                         - origin[axis]))))
-    (folder / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf8")
-    return asset_path
+    body = ET.SubElement(ET.SubElement(xml, "worldbody"), "body", name=prefix + "body")
+    root = next(iter(sample.links))
+    bodies = {root: body}
+    if sample.joints:
+        ET.SubElement(xml, "compiler", angle="radian")
+    for i, edge in enumerate(sample.joints):
+        child = edge["child"]
+        node = bodies[child] = ET.SubElement(bodies[edge["parent"]], "body",
+                                             name=prefix + f"link_{i+1}")
+        ET.SubElement(node, "joint", name=prefix + edge["name"], type=edge["type"],
+                      axis=fmt(edge["axis"]), pos=fmt(edge["origin"]), limited="true",
+                      range=fmt(edge["range"]), damping=str(edge["damping"]),
+                      frictionloss=str(edge["frictionloss"]))
+    for key, props in sample.link_props.items():
+        moments, quat = principal(props)
+        ET.SubElement(bodies[key], "inertial", mass=str(props["mass"]),
+                      pos=fmt(props["center_mass"]), diaginertia=fmt(moments), quat=fmt(quat))
+    owners = {k: bodies[v] for k, v in sample.owners.items()}
+    names = sample.meta["part_ids"]
+    for key, token in names.items():
+        f = sample.finishes[key]
+        name = prefix + token
+        contact = ET.SubElement(defaults, "default", {"class": name + "_collision"})
+        ET.SubElement(contact, "geom", group="3", condim="6", contype="1", conaffinity="1",
+                      **{k: fmt(f[k]) for k in ("friction", "solref", "solimp")})
+        ET.SubElement(assets, "material", name=name + "_finish", rgba=fmt(f["rgba"]),
+                      **{k: str(f[k]) for k in ("metallic", "roughness", "specular", "shininess")})
+        ET.SubElement(assets, "mesh", name=name, file=token + ".obj")
+        ET.SubElement(owners[key], "geom", name=name, type="mesh", mesh=name, material=name + "_finish",
+                      group="1", contype="0", conaffinity="0", mass="0")
+    for i, (key, hull) in enumerate(sample.hulls):
+        token = names[key]
+        path = folder / f"collision_{token}_{i}.obj"
+        hull.export(str(path), include_texture=False)
+        name = prefix + path.stem
+        ET.SubElement(assets, "mesh", name=name, file=path.name, maxhullvert="32")
+        ET.SubElement(owners[key], "geom", {"class": prefix + token + "_collision"},
+                      name=name, type="mesh", mesh=name, mass="0", rgba="0 0 0 0")
+    for site in sample.meta["sites"].values():
+        attrs = {k: fmt(site[k]) for k in ("pos", "xyaxes") if k in site}
+        ET.SubElement(owners[site.get("part", root)], "site", name=site["name"], size=".004", group="4", rgba="0 0 0 0", **attrs)
+    asset = folder / "asset.xml"
+    ET.ElementTree(xml).write(asset, encoding="utf8", xml_declaration=True)
+    mujoco.MjModel.from_xml_path(str(asset))
+    stage = ET.fromstring(STAGE)
+    if sample.joints:
+        ET.SubElement(stage, "compiler", angle="radian")
+    ET.SubElement(stage, "option", timestep=".001")
+    visual = ET.SubElement(stage, "visual")
+    ET.SubElement(visual, "headlight", ambient=".32 .32 .32", diffuse=".4 .4 .4", specular="0 0 0")
+    stage.find("worldbody/light").set("dir", ".3 .4 -1")
+    stage.find("worldbody/geom").set("rgba", ".62 .64 .66 1")
+    low = min(m.bounds[0, 2] for m in sample.parts.values())
+    scene = build_scene(asset, folder / "scene.xml", [
+        dict(prefix="", pos=(0, 0, .012 - low), free=True, name="object")], stage)
+    return asset, scene

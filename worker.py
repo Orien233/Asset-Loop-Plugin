@@ -2,7 +2,6 @@
 import sys
 from pathlib import Path
 
-from asset_loop.materials import materialize
 from asset_loop.runner import run
 
 

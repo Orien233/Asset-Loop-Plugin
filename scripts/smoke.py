@@ -11,7 +11,7 @@ stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 output = root / "runs" / ("smoke-" + stamp + "-" + uuid.uuid4().hex[:6])
 output.mkdir(parents=True)
 subprocess.run([sys.executable, "-m", "asset_loop", "eval", "--generator",
-                str(root / "examples" / "mug.py"), "--count", "3", "--out", str(output)],
+                str(root / "examples" / "mug.py"), "--profile", "handled_vessel", "--count", "3", "--out", str(output)],
                cwd=root, check=True)
 report = json.loads((output / "feedback.json").read_text(encoding="utf8"))
 for row in json.loads((output / "results.json").read_text(encoding="utf8")):

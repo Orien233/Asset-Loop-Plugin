@@ -11,8 +11,20 @@ class Sample:
     backend: str
     row: dict
     render: bool
-    parts: tuple = ()
+    profile: str = "rigid_general"
+    probes: tuple = ()
+    multiview: bool = False
+    parts: dict = None
+    finishes: dict = None
+    sites: dict = None
+    props: dict = None
+    hulls: list = None
+    meta: dict = None
     model: object = None
+    joints: list = None
+    links: dict = None
+    owners: dict = None
+    link_props: dict = None
 
     @property
     def directory(self):
