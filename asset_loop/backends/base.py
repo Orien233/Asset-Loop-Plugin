@@ -25,6 +25,10 @@ class Sample:
     links: dict = None
     owners: dict = None
     link_props: dict = None
+    parameters: dict = None
+    joint_poses: tuple = ()
+    mass_parts: dict = None
+    collision_parts: dict = None
 
     @property
     def directory(self):

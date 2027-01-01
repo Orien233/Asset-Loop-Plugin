@@ -49,7 +49,7 @@ def rendering_default():
 
 def inspect_environment() -> Dict[str, Any]:
     flags = _dependency_flags()
-    flags.update(isaacsim=_has_module("isaacsim"), pxr=flags["usd-core"])
+    flags.update(cadquery=_has_module("cadquery"), fcl=_has_module("fcl"), isaacsim=_has_module("isaacsim"), pxr=flags["usd-core"])
     return {
         "dependencies": flags,
         "MUJOCO_GL": os.environ.get("MUJOCO_GL", rendering_default()),

@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from .router import BACKENDS
+from .review import MODES
 RENDER_BACKENDS = ("mujoco", "dual")
 
 
@@ -115,6 +116,16 @@ def _run_worker(args, command):
     for entry in args.probes.split(",") if args.probes else ():
         if entry.partition(":")[0] not in {"cavity", "through_hole", "part_attachment"}:
             raise CliError("usage_error", f"Unknown probe {entry}", 2)
+    poses = getattr(args, "joint_poses", None)
+    if poses is not None:
+        if args.backend not in RENDER_BACKENDS:
+            raise CliError("usage_error", "--joint-poses requires mujoco or dual", 2)
+        try:
+            values = [float(v) for v in poses.split(",")]
+            if not all(0 <= v <= 1 for v in values) or len(set(values)) != len(values):
+                raise ValueError
+        except ValueError:
+            raise CliError("usage_error", "Expected unique joint fractions in [0, 1]", 2)
     generator = args.generator.resolve()
     if not generator.is_file():
         raise CliError("generator_not_found", f"generator not found: {generator}")
@@ -130,6 +141,15 @@ def _run_worker(args, command):
     ]
     if args.task_probes is not None:
         cmd.extend(["--task-probes", str(args.task_probes.resolve())])
+    if args.category_probes is not None:
+        cmd.extend(["--category-probes", str(args.category_probes.resolve())])
+    cmd.extend(["--mode", args.mode, "--sampling", args.sampling])
+    if args.reference_plan:
+        cmd.extend(["--reference-plan", str(args.reference_plan.resolve())])
+    if poses:
+        cmd.extend(["--joint-poses", poses])
+    if getattr(args, "diversity", False):
+        cmd.extend(["--diversity", "1"])
     try:
         proc = subprocess.run(cmd, stdout=sys.stderr, env=env)
     except OSError as exc:
@@ -152,14 +172,22 @@ def _run_worker(args, command):
     result = {
         "ok": True,
         "backend": args.backend,
+        "sampling": args.sampling,
+        "mode": feedback.get("mode", args.mode),
         "passed": feedback.get("passed"),
         "total": feedback.get("total"),
         "checks": feedback.get("checks"),
         "feedback_path": str(feedback_path),
         "top_failures": feedback.get("top_failures", []),
     }
+    if "population_checks" in feedback:
+        result["population_checks"] = feedback["population_checks"]
+        result["population_passed"] = feedback["population_passed"]
     if "task_checks" in feedback:
         result["task_checks"] = {k: feedback["task_checks"][k] for k in ("passed", "total")}
+    if "category_checks" in feedback:
+        result["category_checks"] = {k: feedback["category_checks"][k] for k in ("passed", "total")}
+        result["generic_passed"] = feedback.get("generic_passed")
     return out, result
 
 
@@ -174,6 +202,7 @@ def cmd_eval(args):
         if not overview.is_file():
             raise CliError("missing_artifact", f"missing {overview}")
         overview_path = str(overview)
+    result["review_path"] = str(out / "review.json")
     result["results_path"] = str(results_path)
     result["overview_path"] = overview_path
     return result
@@ -216,8 +245,16 @@ def build_parser():
         p_run.add_argument("--profile", choices=("rigid_general", "open_vessel", "handled_vessel"),
                            default="rigid_general")
         p_run.add_argument("--task-probes", type=Path, help="Optional trusted Python module with check(sample)")
+        p_run.add_argument("--category-probes", type=Path,
+                           help="Optional trusted Python module with check(sample); failures block passed and export")
+        p_run.add_argument("--mode", choices=MODES, default="standard",
+                           help="standard (default) or enhanced; enhanced critics run on the host, no LLM in the worker")
+        p_run.add_argument("--reference-plan", type=Path, help="JSON sources and feature predicates")
+        p_run.add_argument("--sampling", choices=("random", "boundary", "stratified", "pairwise"), default="random")
         p_run.add_argument("--probes", default="", help="Comma-separated probe[:part] entries")
         if name == "eval":
+            p_run.add_argument("--joint-poses", help="Comma-separated normalized joint fractions, e.g. 0,0.5,1")
+            p_run.add_argument("--diversity", action="store_true", help="Compare passing zero-pose shapes")
             p_run.add_argument("--multiview", action="store_true")
         p_run.set_defaults(func=func)
     return parser

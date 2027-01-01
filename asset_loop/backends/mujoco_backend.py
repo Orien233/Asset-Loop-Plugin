@@ -37,6 +37,10 @@ class MujocoBackend(BackendAdapter):
             target = sample.root / "frames" / (row["id"] + ".png")
             frames = scene_io.render(model, sample.parts, target, sample.multiview)
             row["views"] = {k: sample.relative(v) for k, v in frames.items()}
+            if sample.joint_poses and sample.joints:
+                poses = scene_io.render_poses(model, sample.parts, target, sample.joint_poses, sample.multiview)
+                row["pose_views"] = {label: {k: sample.relative(v) for k, v in views.items()}
+                                     for label, views in poses.items()}
             row["frame"] = next(iter(row["views"].values()))
             with Image.open(next(iter(frames.values()))) as image:
                 row["image_std"] = float(np.asarray(image.convert("RGB"), dtype=float).std())

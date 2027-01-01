@@ -134,7 +134,7 @@ def collect(queries, folder, count=12, cache_dir=None):
                 if not re.fullmatch(r"CC0|Public domain|CC BY(?:-SA)? [1-4]\.0", license_name, re.I):
                     continue
                 url = info.get("thumburl", info.get("url", ""))
-                if not url.startswith("https://upload.wikimedia.org/") or url in seen:
+                if not url.startswith(("https://upload.wikimedia.org/", "https://thumb.wikimedia.org/")) or url in seen:
                     continue
                 if info.get("mime") not in (None, "image/jpeg", "image/png"):
                     continue

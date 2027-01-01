@@ -13,6 +13,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+cad = ["cadquery>=2.5,<2.8"]
+qc = ["python-fcl>=0.7"]
 mujoco = ["coacd>=1.0.14", "mujoco>=3.3,<4"]
 isaac_usd = ["coacd>=1.0.14", "usd-core>=24.5"]
 dual = ["asset-loop[mujoco,isaac_usd]"]
@@ -26,3 +28,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["asset_loop*"]
+
+[tool.setuptools.package-data]
+"asset_loop._articraft" = ["LICENSE"]

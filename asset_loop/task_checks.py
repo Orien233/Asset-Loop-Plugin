@@ -1,4 +1,4 @@
-"""Task-specific checks that run after backend evaluation."""
+"""Task and category checks that run after backend evaluation."""
 import copy
 import dataclasses
 import json
@@ -6,6 +6,8 @@ import math
 from collections.abc import Mapping
 
 import numpy as np
+
+_SHARED_FIELDS = ("generator", "root")
 
 
 def _clean(value, path):
@@ -31,11 +33,11 @@ def _clean(value, path):
     raise TypeError(f"{path} has unsupported type {type(value).__name__}")
 
 
-def normalize(result):
+def normalize(result, label="task"):
     if not isinstance(result, Mapping) or not result:
-        raise TypeError("Task check must return a nonempty mapping")
+        raise TypeError(f"{label.capitalize()} check must return a nonempty mapping")
     if "pass_" in result:
-        result = {"task": result}
+        result = {label: result}
     out = {}
     for name, entry in result.items():
         if not isinstance(name, str) or not name:
@@ -50,11 +52,17 @@ def normalize(result):
     return out
 
 
-def evaluate(check, sample):
+def isolate(sample):
+    """Return a sample copy whose mutable state cannot leak into the run or into other probes."""
+    state = {field.name: getattr(sample, field.name) for field in dataclasses.fields(sample)
+             if field.name not in _SHARED_FIELDS}
+    return dataclasses.replace(sample, **copy.deepcopy(state))
+
+
+def evaluate(check, sample, label="task"):
     try:
-        probe = dataclasses.replace(sample, **copy.deepcopy({k: getattr(sample, k) for k in ('row', 'meta', 'sites', 'finishes', 'props')}))
-        return normalize(check(probe))
-    except Exception as exc:
+        return normalize(check(isolate(sample)), label)
+    except (Exception, SystemExit) as exc:
         return {"probe_error": {"pass_": False, "error": f"{type(exc).__name__}: {exc}"}}
 
 
@@ -63,7 +71,14 @@ def all_passed(checks):
         isinstance(entry, Mapping) and entry.get("pass_") is True for entry in checks.values())
 
 
-def summarize(rows):
-    failures = [dict(seed=row.get("seed"), task_checks=row.get("task_checks"))
-                for row in rows if not all_passed(row.get("task_checks"))]
+def failing(checks):
+    if not isinstance(checks, Mapping):
+        return {}
+    return {name: entry for name, entry in checks.items()
+            if not isinstance(entry, Mapping) or entry.get("pass_") is not True}
+
+
+def summarize(rows, key="task_checks"):
+    failures = [{"seed": row.get("seed"), key: row.get(key)}
+                for row in rows if not all_passed(row.get(key))]
     return dict(total=len(rows), passed=len(rows) - len(failures), failures=failures)

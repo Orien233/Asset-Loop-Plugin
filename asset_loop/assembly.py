@@ -13,7 +13,7 @@ STAGE = ('<mujoco model="test"><worldbody><geom name="floor" solref=".006 1" typ
 
 
 def fmt(values):
-    return " ".join(f"{float(v):.10g}" for v in values)
+    return " ".join(f"{float(v):.17g}" for v in values)
 
 
 def rename(node, old, new):

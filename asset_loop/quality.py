@@ -2,6 +2,7 @@
 import numpy as np
 import trimesh
 
+from .primitive_collision import plan
 from .mass import integrate, integrate_links
 from .materials import validate_finishes
 
@@ -88,13 +89,20 @@ def kinematics(parts, joints, links=None):
 
 def load_ir(sample):
     seed = sample.row["seed"]
-    ir = sample.generator.build(seed)
+    if sample.parameters is None:
+        ir = sample.generator.build(seed)
+    else:
+        ir = sample.generator.build(seed, params=dict(sample.parameters))
     if isinstance(ir, tuple) and len(ir) == 3:
         parts = dict(body=ir[0], handle=ir[1])
         finishes = {k: sample.generator.finish(seed, k) for k in parts}
         ir = dict(parts=parts, finishes=finishes, metadata=ir[2])
     if not isinstance(ir, dict) or not isinstance(ir.get("metadata", {}), dict):
         raise ValueError("Expected a dictionary IR and design metadata")
+    if sample.parameters is not None:
+        actual = ir.get("metadata", {}).get("parameters", {})
+        if not isinstance(actual, dict) or any(k not in actual or actual[k] != v for k, v in sample.parameters.items()):
+            raise ValueError("build must echo requested parameters in metadata.parameters")
     parts = ir.get("parts")
     if not (isinstance(parts, dict) and parts and isinstance(ir.get("finishes"), dict)
             and parts.keys() == ir["finishes"].keys()):
@@ -109,18 +117,41 @@ def load_ir(sample):
     sample.sites = validate_sites(ir.get("sites", {}))
     sample.finishes = validate_finishes(ir["finishes"])
     sample.links, sample.joints = kinematics(parts, ir.get("joints", []), ir.get("links"))
+    if not sample.joints and isinstance(ir.get("roles"), dict):
+        root = next((p for p in parts if ir["roles"].get(p, "structural") == "structural"), None)
+        if root is None:
+            raise ValueError("A rigid asset needs a structural part")
+        sample.links = {root: list(parts)}
     sample.owners = {p: k for k, group in sample.links.items() for p in group}
+    sample.mass_parts = sample.collision_parts = parts
+    if "roles" in ir or "collision_parent" in ir:
+        from .representation import resolve
+        sample.mass_parts, sample.collision_parts, roles = resolve(ir, parts, sample.owners, sample.finishes)
+        sample.row["representation"] = dict(roles=roles, collision_parent=ir.get("collision_parent", {}),
+                                            mass_order=list(sample.mass_parts),
+                                            collision_sources=list(sample.collision_parts))
+    if "relationships" in ir:
+        from .sdk.assembly import check_relationships
+        checks = check_relationships(parts, sample.owners, sample.joints, ir["relationships"])
+        sample.row["relationships"] = checks
+        if not all(c["pass_"] for c in checks):
+            raise ValueError("Declared assembly relationship failed")
     if sample.joints:
         for name, site in sample.sites.items():
             part = ir["sites"][name].get("part", next(iter(sample.links)))
             if part not in parts:
                 raise ValueError(f"Unknown site part: {part}")
             site["part"] = part
-        sample.link_props, sample.props = integrate_links(parts, sample.finishes, sample.links)
+        groups = sample.links
+        if "representation" in sample.row:
+            groups = {link: [p for role in ("accessory", "structural") for p in members
+                             if roles[p] == role] for link, members in sample.links.items()}
+            sample.row["representation"]["mass_order"] = [p for group in groups.values() for p in group]
+        sample.link_props, sample.props = integrate_links(sample.mass_parts, sample.finishes, groups)
         sample.row.update(joints=sample.joints, links=sample.links, link_properties=sample.link_props)
     else:
-        sample.props = integrate(parts, sample.finishes)
-        sample.link_props = {next(iter(parts)): sample.props}
+        sample.props = integrate(sample.mass_parts, sample.finishes)
+        sample.link_props = {next(iter(sample.links)): sample.props}
     sample.row.update(metadata=ir.get("metadata", {}), sites=sample.sites,
                       finishes=sample.finishes, mass_kg=sample.props["mass"],
                       union_volume_m3=sample.props["volume"], mass_properties=sample.props)
@@ -202,7 +233,7 @@ def _contact_groups(parts, finishes, owners=None):
     return result
 
 
-def collision_hulls(parts, finishes=None, owners=None):
+def collision_hulls(parts, finishes=None, owners=None, *, routes=None):
     """Split concave parts independently so each collider retains its material."""
     import coacd
     if len(parts) > 32:
@@ -210,18 +241,36 @@ def collision_hulls(parts, finishes=None, owners=None):
             raise ValueError("Grouping more than 32 parts requires contact properties")
         parts = _contact_groups(parts, finishes, owners)
     coacd.set_log_level("off")
-    weights = np.array([0 if m.is_convex else np.sqrt(m.area) for m in parts.values()])
+    plans = [None if m.is_convex else plan(m) for m in parts.values()]
+    # Use SDK targets when all concave parts have construction data.
+    # Mixed assemblies retain area weighting so free meshes still get a share.
+    known = all(m.is_convex or p is not None for m, p in zip(parts.values(), plans))
+    weights = np.array([0 if m.is_convex else (p.preferred - 1 if known else np.sqrt(m.area))
+                        for m, p in zip(parts.values(), plans)])
     budget = np.ones(len(parts), dtype=int)
     if weights.sum():
         extra = (32 - len(parts)) * weights / weights.sum()
         budget += np.floor(extra).astype(int)
         remainder = np.argsort(-(extra % 1))[:32 - budget.sum()]
         budget[remainder] += 1
+    # Return unused SDK allowance to free-form concave parts.
+    free = [i for i, (m, candidate) in enumerate(zip(parts.values(), plans))
+            if not m.is_convex and candidate is None]
+    if free:
+        for i, candidate in enumerate(plans):
+            if candidate is not None:
+                budget[i] = min(budget[i], candidate.preferred)
+        while budget.sum() < 32:
+            budget[max(free, key=lambda i: weights[i] / budget[i])] += 1
     result = []
-    for (name, mesh), limit in zip(parts.items(), budget):
-        if mesh.is_convex:
-            chunks = [mesh.vertices]
-        else:
+    for (name, mesh), limit, primitive in zip(parts.items(), budget, plans):
+        route = "convex"
+        chunks = [mesh.vertices] if mesh.is_convex else None
+        if primitive is not None and limit >= primitive.minimum:
+            chunks = primitive.chunks(int(limit))
+            route = primitive.method
+        if not chunks:
+            route = "coacd"
             split = _planar_support(mesh) if limit > 1 else None
             if split:
                 base, mesh = split
@@ -233,7 +282,9 @@ def collision_hulls(parts, finishes=None, owners=None):
             if split:
                 chunks.append(base)
         if not chunks or len(chunks) > limit:
-            raise ValueError(f"CoACD exceeded the hull budget for {name}")
+            raise ValueError(f"Decomposition exceeded the hull budget for {name}")
+        if routes is not None:
+            routes[name] = dict(method=route, hulls=len(chunks))
         for vertices in chunks:
             hull = _hull(vertices)
             if hull is None or not hull.is_volume or len(hull.vertices) > 32:
